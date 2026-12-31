@@ -127,6 +127,19 @@ def _inventory_db_audit(live_slots, check_file_lists=True):
 
 
 
+def _require_library(state: Dict[str, Any]) -> None:
+    """Raise unless ``state`` is a real answer from the library.
+
+    When the library can't be queried, the state holds no slots (or stale
+    ones), which must not be read as "every tape has been removed"."""
+    from .state import TapeError
+    if not state.get("ok"):
+        raise TapeError(f"The library could not be read ({state.get('last_error') or 'unknown error'}). "
+                        "No tapes were marked as removed.")
+    if not state.get("slots"):
+        raise TapeError("The library reported no slots at all. No tapes were marked as removed.")
+
+
 def inventory_worker(mode: str = "full"):
     """
     Inventory worker — two modes:
@@ -199,6 +212,7 @@ def inventory_worker(mode: str = "full"):
 
         # ── Snapshot hardware state before we do anything ────────────────────
         state      = refresh_state()
+        _require_library(state)
         drive_info = state.get("drive", {})
         orig_slot  = drive_info.get("loaded_from_slot") or shared_state._last_known_loaded_slot
 
@@ -258,6 +272,7 @@ def inventory_worker(mode: str = "full"):
 
         # ── Re-read hardware state after the physical scan ───────────────────
         fresh_state = refresh_state()
+        _require_library(fresh_state)
         fresh_slots = fresh_state.get("slots", [])
         fresh_drive = fresh_state.get("drive", {})
 

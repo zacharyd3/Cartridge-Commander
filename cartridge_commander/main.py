@@ -33,6 +33,8 @@ def _log_startup_banner() -> None:
               cfg.DEVICE_INFO.get("sw_version", "?"), os.getpid(), sys.version.split()[0])
     _log.info("Devices: changer=%s tape=%s sg_device=%s",
               cfg.CHANGER or "(unset)", cfg.TAPE or "(unset)", cfg.SG_DEVICE or "(unset)")
+    for note in cfg.DEVICE_NOTES:
+        _log.info(note)
     _log.info("Paths: backup_root=%s restore_root=%s catalog_db=%s",
               cfg.BACKUP_ROOT, cfg.RESTORE_ROOT, cfg.TAPE_CATALOG_DB)
     _log.info("Tape: block=%s KiB, command_timeout=%ss, mail_slot=%s, magazine_size=%s",
@@ -56,6 +58,12 @@ def run() -> None:
     _log_startup_banner()
     monitor.start()
     os.makedirs(TAPE_INDEX_DIR, exist_ok=True)
+    # Compacting the catalog needs a temporary copy as big as the catalog.  By
+    # default that goes to /tmp, i.e. into Docker's own storage, which every
+    # other container shares and which may be on a slow disk.
+    db_dir = os.path.dirname(os.path.abspath(TAPE_CATALOG_DB))
+    os.makedirs(db_dir, exist_ok=True)
+    os.environ.setdefault("SQLITE_TMPDIR", db_dir)
     with monitor.startup_step("opening the catalog"):
         init_tape_catalog()
         migrate_legacy_tape_indexes()
