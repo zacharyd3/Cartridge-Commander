@@ -39,23 +39,21 @@ In the Unraid GUI, **Docker > Add Container**, and fill in:
 | `/var/lib/tl2000` | `/mnt/user/appdata/cartridge-commander` | index DB, schedules, backup records — must persist |
 | `/mnt` (or narrower, e.g. `/mnt/user/backups`) | matching host path | wherever `BACKUP_ROOT`/`RESTORE_ROOT` point |
 
-**Device mappings** — add one "Device" entry per device the app talks to.
-Unraid uses the same path on both sides of the mapping, so each value is
-entered once, and **the matching env var must be that identical bare path**:
+**Device mappings** — add one "Device" entry for each of these. Docker only
+gives a container the devices listed here, so this part is required; run
+[`scripts/identify-devices.sh`](scripts/identify-devices.sh) to see which is which:
 
-| Device entry | Matching variable | Notes |
-|---|---|---|
-| `/dev/tape-changer` | `TL_CHANGER` | the changer (see [Stable device paths](#stable-device-paths-recommended)) |
-| `/dev/nst0` | `TL_TAPE` | the tape drive, non-rewinding |
-| `/dev/tape-drive-sg` | `SG_DEVICE` | drive's generic device, only if using health polling |
+| Device entry | What it is |
+|---|---|
+| `/dev/sgN` of the changer | the library's robot |
+| `/dev/nst0` | the tape drive, non-rewinding |
+| `/dev/sgN` of the drive | optional, for the drive health page |
 
-> **Enter device variables as a bare path — no colons.** Docker's underlying
-> flag uses `host:container` syntax (`--device=/dev/sg10:/dev/sg10`), and a
-> colon that ends up in the *variable* (`TL_CHANGER=:/dev/sg10`) makes it a
-> relative path that cannot resolve. `mtx` then just exits non-zero and the UI
-> reports **0 tapes with the drive offline** — which looks like a hardware
-> fault but is a typo. The app validates these paths at startup
-> and logs an explicit `CONFIG ERROR` instead of failing silently.
+The app works out which device is which by itself, so **no variables are
+needed**. If one is missing or its number has changed, the container log names
+the device to add. If you have several libraries, or detection gets it wrong,
+set `TL_CHANGER`, `TL_TAPE` or `SG_DEVICE` to the bare path (`/dev/sg12`, no
+colons).
 
 Passing explicit `--device` entries is enough for the container (running
 as root by default) to read/write those nodes — **you do not need
@@ -120,16 +118,15 @@ immediately. `/dev/tape-changer` and `/dev/tape-drive-sg` will now always
 point at the right hardware, and Docker resolves `--device` symlinks at
 container start — so after the next reboot, just restarting the container
 picks up whatever `sgN` udev assigned this time, with no template edits.
-Point `TL_CHANGER`/`SG_DEVICE` (and the matching `--device` flags) at these
-symlinks instead of raw `/dev/sgN` paths.
+Use these symlinks in the Device entries instead of raw `/dev/sgN` paths.
 
 **Variables** (env vars) — only set what differs from the defaults:
 
 | Variable | Purpose |
 |---|---|
-| `TL_CHANGER` | changer `/dev/sgN` path (default `/dev/sg12`) |
-| `TL_TAPE` | tape drive `/dev/nstN` path (default `/dev/nst0`) |
-| `SG_DEVICE` | drive's `/dev/sgN` for `sg_logs` health data (optional) |
+| `TL_CHANGER` | changer `/dev/sgN` path (default: found automatically) |
+| `TL_TAPE` | tape drive `/dev/nstN` path (default: found automatically) |
+| `SG_DEVICE` | drive's `/dev/sgN` for `sg_logs` health data (default: found automatically if passed in; `none` = off) |
 | `TL_WEBUI_PASSWORD` | sets a password on the web UI / API |
 | `BACKUP_ROOT` | root directory backups are allowed to read from |
 | `RESTORE_ROOT` | root directory restores are written to |

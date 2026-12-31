@@ -3,9 +3,17 @@
 import os
 import stat
 
+from . import devices as _devices
 
-CHANGER              = os.getenv("TL_CHANGER",            "/dev/sg12")
-TAPE                 = os.getenv("TL_TAPE",               "/dev/nst0")
+# The changer, tape drive and the drive's sg node (for health data).  Found
+# automatically among the devices given to the container; see devices.resolve.
+_device_paths, DEVICE_NOTES, DEVICE_PROBLEMS = _devices.resolve({
+    "changer": ("TL_CHANGER", os.getenv("TL_CHANGER", ""), "/dev/sg12"),
+    "tape":    ("TL_TAPE",    os.getenv("TL_TAPE", ""),    "/dev/nst0"),
+    "sg":      ("SG_DEVICE",  os.getenv("SG_DEVICE", ""),  ""),
+})
+CHANGER              = _device_paths["changer"]
+TAPE                 = _device_paths["tape"]
 POLL_SECONDS         = int(os.getenv("TL_POLL_SECONDS",   "15"))
 COMMAND_TIMEOUT      = int(os.getenv("TL_COMMAND_TIMEOUT","60"))
 WEBUI_PASSWORD       = os.getenv("TL_WEBUI_PASSWORD",     "")
@@ -61,7 +69,7 @@ PRE_BACKUP_HOOK      = os.getenv("PRE_BACKUP_HOOK",      "")
 POST_BACKUP_HOOK     = os.getenv("POST_BACKUP_HOOK",     "")
 
 # Tape health / sg3_utils
-SG_DEVICE            = os.getenv("SG_DEVICE",            "")  # e.g. /dev/sg0 (the tape drive, not changer)
+SG_DEVICE            = _device_paths["sg"]  # e.g. /dev/sg0 (the tape drive, not changer)
 
 # Verification
 VERIFY_AFTER_BACKUP  = os.getenv("VERIFY_AFTER_BACKUP",  "true").lower() == "true"
@@ -112,7 +120,7 @@ def validate_device_paths():
     UI can still start and show the message rather than the container dying
     with the reason buried in the logs.
     """
-    problems = []
+    problems = list(DEVICE_PROBLEMS)
     # SG_DEVICE is optional (health polling only); the other two are required.
     for name, value, required in (
         ("TL_CHANGER", CHANGER,   True),
@@ -120,7 +128,7 @@ def validate_device_paths():
         ("SG_DEVICE",  SG_DEVICE, False),
     ):
         if not value:
-            if required:
+            if required and not problems:
                 problems.append(f"{name} is empty -- set it to the device path.")
             continue
 

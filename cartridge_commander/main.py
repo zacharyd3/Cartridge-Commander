@@ -33,6 +33,8 @@ def _log_startup_banner() -> None:
               cfg.DEVICE_INFO.get("sw_version", "?"), os.getpid(), sys.version.split()[0])
     _log.info("Devices: changer=%s tape=%s sg_device=%s",
               cfg.CHANGER or "(unset)", cfg.TAPE or "(unset)", cfg.SG_DEVICE or "(unset)")
+    for note in cfg.DEVICE_NOTES:
+        _log.info(note)
     _log.info("Paths: backup_root=%s restore_root=%s catalog_db=%s",
               cfg.BACKUP_ROOT, cfg.RESTORE_ROOT, cfg.TAPE_CATALOG_DB)
     _log.info("Tape: block=%s KiB, command_timeout=%ss, mail_slot=%s, magazine_size=%s",

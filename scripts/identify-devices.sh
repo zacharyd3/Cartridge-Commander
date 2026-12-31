@@ -141,26 +141,19 @@ fi
 V_TAPE="${DRIVE_NST:-/dev/nstN}"
 
 # ---------------------------------------------------------------------------
-# Copy-paste block. Values are listed one per line with no "host:container"
-# arrow syntax anywhere -- a stray ':' pasted into TL_CHANGER produces a path
-# that does not exist, and the app then reports an empty library rather than
-# an obvious error.
+# Copy-paste block.
 # ---------------------------------------------------------------------------
 heading "CONTAINER SETTINGS"
 printf '  Set these in %sDocker > CartridgeCommander > Edit%s\n\n' "$C_B" "$C_R"
-
-printf '  %sVariables%s -- type the bare path exactly as shown.\n' "$C_B" "$C_R"
-printf '           No colons, no quotes, no arrows. ":%s" is NOT the same\n' "${CHANGER_SG:-/dev/sgN}"
-printf '           path as "%s" and will fail with an empty library.\n\n' "${CHANGER_SG:-/dev/sgN}"
-printf '      TL_CHANGER    %s\n' "$V_CHANGER"
-printf '      TL_TAPE       %s\n' "$V_TAPE"
-printf '      SG_DEVICE     %s      (only for sg_logs health polling)\n\n' "$V_DRIVESG"
 
 printf '  %sDevices%s -- add one Device entry per line. Unraid uses the same\n' "$C_B" "$C_R"
 printf '           path on both sides, so each value appears once.\n\n'
 printf '      %s\n' "$V_CHANGER"
 printf '      %s\n' "$V_TAPE"
-printf '      %s      (only if SG_DEVICE is set)\n\n' "$V_DRIVESG"
+printf '      %s      (optional, for drive health data)\n\n' "$V_DRIVESG"
+
+printf '  No variables needed -- the app finds out which device is which.\n'
+printf '           TL_CHANGER, TL_TAPE and SG_DEVICE can be removed.\n\n'
 
 printf '  Then click %sApply%s -- a plain Restart keeps the old settings, because\n' "$C_B" "$C_R"
 printf '  a container is bound to the config it was created with.\n'
