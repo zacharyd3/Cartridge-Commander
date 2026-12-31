@@ -154,7 +154,7 @@ def inventory_worker(mode: str = "full"):
     """
     from .db import list_all_known_indexes, load_tape_index, mark_all_indexes_not_present, mark_tape_archived, read_tape_index_live, save_tape_index, update_tape_index_metadata
     from .drive_history import _save_last_known_loaded_slot, build_loaded_tape_space_info, build_tape_space_info, space_meta_from_info
-    from .state import TapeError, _fmt_ts_short, append_inventory_log, bytes_human, calc_eta_seconds, inventory_should_stop, inventory_wait_if_paused, is_cleaning_volume_tag, log_action, log_traceback, now_ts, request_inventory_resume, run_cmd, set_inventory_state
+    from .state import TapeError, _fmt_ts_short, append_inventory_log, bytes_human, calc_eta_seconds, inventory_should_stop, inventory_wait_if_paused, is_cleaning_volume_tag, log_action, log_traceback, now_ts, request_inventory_resume, run_cmd, secs_human, set_inventory_state
     from .mqtt import publish_state_to_mqtt
     from .changer import refresh_state
     from .notify import check_full_tapes, notify_inventory_done
@@ -576,7 +576,7 @@ def inventory_worker(mode: str = "full"):
         drive_after = refresh_state().get("drive", {})
         drive_tape_after = drive_after.get("volume_tag", "") if not drive_after.get("empty") else ""
         final_msg = (
-            f"Inventory {final_status}. "
+            f"Inventory {final_status} in {secs_human(now_ts() - inv_started_at)}. "
             f"{scanned_count} tape(s) processed. "
             f"Drive: {'tape ' + drive_tape_after if drive_tape_after else 'empty'}."
         )

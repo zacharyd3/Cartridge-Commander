@@ -12,6 +12,8 @@ Environment:
   LOG_HTTP_REQUESTS  quiet (default) -- skip the UI's /api/status polling,
                                         /healthz, static files and icons
                      all             -- log every request, polling included
+                     Reads slower than 5 s are logged either way.
+  LOG_PROGRESS_SECONDS  see ``monitor``
 """
 
 import logging
@@ -128,6 +130,10 @@ def configure_logging() -> None:
     sys.excepthook = _excepthook
 
 
+# Reads (polling included) that take longer than this are logged as slow.
+_SLOW_READ_SECONDS = 5
+
+
 def _is_poll_request(path: str) -> bool:
     return path in _POLL_PATHS or path.startswith(_POLL_PREFIXES)
 
@@ -172,6 +178,8 @@ def log_request(request, response, elapsed_s: float) -> None:
         level = logging.WARNING if status >= 400 else logging.INFO
     elif status >= 400:
         level = logging.WARNING
+    elif is_read and elapsed_s >= _SLOW_READ_SECONDS:
+        level = logging.WARNING
     elif is_read and _is_poll_request(path):
         return
     elif is_read:
@@ -182,6 +190,8 @@ def log_request(request, response, elapsed_s: float) -> None:
         return
 
     parts = [f"{request.remote_addr} {method} {request.full_path.rstrip('?')} -> {status} ({elapsed_s * 1000:.0f} ms)"]
+    if is_read and elapsed_s >= _SLOW_READ_SECONDS:
+        parts.append("slow")
     if not is_read:
         body = request.get_json(silent=True)
         if body is not None:

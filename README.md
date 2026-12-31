@@ -140,7 +140,8 @@ symlinks instead of raw `/dev/sgN` paths.
 | `ALLOW_TAPE_SPANNING` | let a backup larger than its tape's free space continue on further tapes (default `true`; also switchable on the Retention page) |
 | `STARTUP_QUICK_SCAN` | run a quick barcode scan on container start so present tapes don't show as archived (default `true`) |
 | `LOG_LEVEL` | container log (`docker logs`) verbosity: `INFO` (default) or `DEBUG` to also print every status poll command and its output, read-only API requests, per-file archive lines and thread names |
-| `LOG_HTTP_REQUESTS` | `quiet` (default) skips the UI's `/api/status` polling, `/healthz`, static files and icons; `all` logs every request |
+| `LOG_HTTP_REQUESTS` | `quiet` (default) skips the UI's `/api/status` polling, `/healthz`, static files and icons; `all` logs every request; reads slower than 5 s are logged either way |
+| `LOG_PROGRESS_SECONDS` | while a job or startup step is running, how often the container log reports its progress and the app's memory, CPU and disk use (default `60`, `0` = off) |
 
 See the top of `app.py` for the full list of tunables (GFS retention,
 verify sampling, pre/post-backup hooks, etc.) — every one is an
@@ -225,6 +226,21 @@ button presses and MQTT commands with their result, and full tracebacks for
 unexpected errors. The UI's own 5-second status polling and the healthcheck
 are left out so they don't drown everything else; see `LOG_LEVEL` and
 `LOG_HTTP_REQUESTS` above to change that.
+
+While a job runs, a `[progress]` line reports every minute (every 5 minutes
+once it has run for 10 and is still moving) what it is doing. If it has stopped
+moving, the line says for how long and which code or command it is waiting on.
+A `Resources` line next to it shows the app's memory, CPU and disk use and the
+server's load and available memory:
+
+```
+[progress] Inventory running for 3m 0s: scanning, 0/22 slots -- "Moving picker arm…" | no progress for 2m 0s, in: state.py:327 run_cmd < inventory_worker.py:252 inventory_worker
+[progress] Waiting on command for 2m 58s: $ mtx -f /dev/sg12 inventory
+[progress] Resources -- app: memory 48 MB, CPU 1%, disk read 0.0 B/s, write 2.1 KB/s | host: load 1.4, 20110 MB memory available
+```
+
+Slow page loads and library status queries, and app memory above 1 GB, are
+logged as warnings.
 
 ### Health check
 

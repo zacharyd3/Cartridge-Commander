@@ -155,6 +155,14 @@ def compact_catalog() -> None:
     finally:
         conn.close()
 
+def log_catalog_size() -> None:
+    """One line on how big the catalog is; it drives how much work it takes."""
+    with tape_catalog_conn() as conn:
+        tapes, files = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_count), 0) FROM tape_catalog WHERE is_deleted = 0").fetchone()
+    get_logger("app").info("Catalog: %d tape(s), %s files listed, database %.1f MB.",
+                           tapes, f"{files:,}", os.path.getsize(TAPE_CATALOG_DB) / 1e6)
+
 def load_tape_files(vol: str) -> List[str]:
     """The file list of one tape.  Can be millions of entries: call it only
     when the names themselves are needed."""

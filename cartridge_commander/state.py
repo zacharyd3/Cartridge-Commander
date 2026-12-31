@@ -306,6 +306,13 @@ def _is_query_cmd(args) -> bool:
     """True for read-only status queries the UI poll runs every few seconds."""
     return bool(args) and args[-1] == "status"
 
+# Commands run_cmd is waiting on: {thread id: (command line, monotonic start)}
+_running_cmds: Dict[int, Any] = {}
+
+# A status query normally answers within a second or two; slower than this
+# means the library or the host is struggling, so it is logged.
+SLOW_QUERY_SECONDS = 10
+
 def run_cmd(args, timeout=None):
     timeout = timeout or COMMAND_TIMEOUT
     log = get_logger("cmd")
@@ -315,6 +322,7 @@ def run_cmd(args, timeout=None):
     level = logging.DEBUG if _is_query_cmd(args) else logging.INFO
     log.log(level, "$ %s", cmdline)
     started = time.monotonic()
+    _running_cmds[threading.get_ident()] = (cmdline, started)
     try:
         proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -323,7 +331,11 @@ def run_cmd(args, timeout=None):
     except OSError as e:
         log.error("$ %s -- could not run: %s", cmdline, e)
         raise
+    finally:
+        _running_cmds.pop(threading.get_ident(), None)
     elapsed = time.monotonic() - started
+    if level == logging.DEBUG and elapsed >= SLOW_QUERY_SECONDS:
+        log.warning("$ %s -- slow: took %.1fs", cmdline, elapsed)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "Command failed").strip()
         # A failing status query is routine (``mt status`` on an empty drive)
