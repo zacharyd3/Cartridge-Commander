@@ -8,20 +8,20 @@ import os
 import sys
 import datetime
 import threading
-import sqlite3
 from .flaskapp import app
 from . import config as cfg
 from .config import CHANGER, INCREMENTAL_DIR, STARTUP_QUICK_SCAN, TAPE_CATALOG_DB, TAPE_INDEX_DIR, validate_device_paths
 from .logsetup import LOG_HTTP_REQUESTS, LOG_LEVEL, configure_logging, get_logger
 from .settings import _load_gfs_config, _load_ha_config, _load_notify_config, _load_restore_subfolder_pattern, _load_tape_fill_strategy, _load_allow_tape_spanning, _load_tape_full_reserve_pct
 from .changer import refresh_state
-from .db import _load_action_log, db_log, init_tape_catalog, list_all_known_indexes, migrate_legacy_tape_indexes
+from .db import _load_action_log, compact_catalog, db_log, init_tape_catalog, list_all_known_indexes, log_catalog_size, migrate_legacy_tape_indexes
 from .drive_history import _load_drive_history, _load_last_known_loaded_slot
 from .records import _load_backup_records
 from .mqtt import mqtt_available, mqtt_loop
 from .scheduler import _load_schedules, scheduler_loop
 from .inventory_worker import inventory_worker
 from . import routes  # noqa: F401 -- import for its @app.route registration side effects
+from . import monitor
 from . import state as shared_state
 
 _log = get_logger("app")
@@ -54,18 +54,17 @@ def _log_startup_banner() -> None:
 def run() -> None:
     configure_logging()
     _log_startup_banner()
+    monitor.start()
     os.makedirs(TAPE_INDEX_DIR, exist_ok=True)
-    init_tape_catalog()
-    migrate_legacy_tape_indexes()
-    # Compact the DB on startup — reclaims space from deleted rows and soft-deleted
-    # catalog entries.  VACUUM cannot run inside a transaction so we open a raw
-    # connection.  This is fast (seconds) for a small tape-library DB.
+    with monitor.startup_step("opening the catalog"):
+        init_tape_catalog()
+        migrate_legacy_tape_indexes()
     try:
-        _vconn = sqlite3.connect(TAPE_CATALOG_DB)
-        _vconn.execute("VACUUM")
-        _vconn.close()
+        with monitor.startup_step("compacting the catalog"):
+            compact_catalog()
     except Exception as e:
         _log.warning("Startup VACUUM of %s failed: %s", TAPE_CATALOG_DB, e)
+    log_catalog_size()
     # Check the device paths before any worker shells out to mtx/mt. A bad path
     # otherwise surfaces as "0 tapes, drive offline", which reads as a hardware
     # fault instead of a config typo. Advisory only -- we still start serving so
@@ -92,7 +91,8 @@ def run() -> None:
     # later one overwrote, and where the surviving one sits.  Runs once.
     try:
         from .tape_layout import migrate_legacy_layout
-        migrate_legacy_layout()
+        with monitor.startup_step("checking the tape layout"):
+            migrate_legacy_layout()
     except Exception as e:
         _log.warning("Tape layout upgrade failed: %s", e)
     # Tape-full alerts announce tapes as they fill; the first time, note the
@@ -111,7 +111,8 @@ def run() -> None:
                   _s.get("label", "?"), _s.get("mode", "?"), _s.get("backup_mode", "full"),
                   "enabled" if _s.get("enabled", True) else "disabled",
                   datetime.datetime.fromtimestamp(_nr).strftime("%Y-%m-%d %H:%M") if _nr else "not scheduled")
-    refresh_state()
+    with monitor.startup_step("querying the library"):
+        refresh_state()
     # Warn about tapes that have size data but no file index — these need a
     # "Read Index" pass with the tape loaded to recover the file list.
     try:

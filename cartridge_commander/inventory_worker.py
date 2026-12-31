@@ -1,24 +1,26 @@
 """inventory_worker module (split from the original monolithic app.py)."""
 
-import json
 import time
 from typing import Any, Dict, Optional
 from .config import CHANGER, COMMAND_TIMEOUT
 from . import state as shared_state
 
 
-def _inventory_db_audit(live_slots):
-    """Audit and repair the tape catalog after a full inventory scan.
+def _inventory_db_audit(live_slots, check_file_lists=True):
+    """Audit and repair the tape catalog after an inventory scan.
+
+    Checks 2 and 4 read every tape's whole file list from disk, so quick scans
+    (one runs at every startup) skip them with ``check_file_lists=False``.
 
     Checks performed:
       1. Orphaned entries — volume in catalog but not seen in any live slot.
          → Mark present=0, log warning. Do NOT delete; tape may be off-site.
-      2. Broken file lists — file_count > 0 but files_json is empty or invalid.
+      2. Broken file lists — file_count > 0 but the file list is empty or invalid.
          → Reset file_count=0 so the tape shows up for re-indexing next scan.
       3. Entries with used_bytes > 0 but file_count = 0 — data written but
          no TOC. Cross-reference backup_records to repair used_bytes if possible.
-      4. Corrupt files_json — not valid JSON or not a list.
-         → Reset to '[]' and file_count=0.
+      4. Corrupt file list — not valid JSON or not a list.
+         → Drop it and set file_count=0.
       5. Duplicate volume_tag entries (shouldn't happen with UNIQUE constraint
          but handle legacy data) — keep the one with most files.
     """
@@ -44,45 +46,36 @@ def _inventory_db_audit(live_slots):
             changed["present"] = False
             append_inventory_log(f"Audit: {vol} not found in any slot — marking not-present.")
 
-        # 2 & 4. Validate files_json
-        raw_files_json = None
-        try:
+        # 2 & 4. Validate the file list.  SQLite does the parsing: building
+        # millions of Python strings per tape just to count them is what we
+        # can't afford, and it would hold up every other thread meanwhile.
+        if check_file_lists:
+            stored_count = int(idx.get("file_count") or 0)
             with tape_catalog_conn() as conn:
+                # -1 = corrupt, NULL/no row = no list
                 row = conn.execute(
-                    "SELECT files_json, file_count FROM tape_catalog WHERE volume_tag=? AND is_deleted=0",
-                    (vol,)
+                    "SELECT CASE WHEN NOT json_valid(files_json) THEN -1 "
+                    "WHEN json_type(files_json) <> 'array' THEN -1 "
+                    "ELSE json_array_length(files_json) END "
+                    "FROM tape_files WHERE volume_tag = ?", (vol,)
                 ).fetchone()
-            if row:
-                raw_files_json = row["files_json"]
-                stored_count   = int(row["file_count"] or 0)
-        except Exception:
-            pass
-
-        if raw_files_json is not None:
-            try:
-                parsed = json.loads(raw_files_json or "[]")
-                if not isinstance(parsed, list):
-                    raise ValueError("not a list")
-                actual_count = len(parsed)
-                # Fix file_count mismatch
-                if actual_count != stored_count and actual_count > 0:
-                    changed["file_count"] = actual_count
-                    append_inventory_log(
-                        f"Audit: {vol} file_count mismatch ({stored_count} stored, "
-                        f"{actual_count} actual) — correcting."
-                    )
-                elif actual_count == 0 and stored_count > 0:
-                    # files_json is an empty list but file_count claims non-zero
-                    changed["file_count"] = 0
-                    append_inventory_log(
-                        f"Audit: {vol} claims {stored_count} files but files_json is empty — "
-                        f"resetting file_count so tape re-indexes on next scan."
-                    )
-            except (json.JSONDecodeError, ValueError):
-                # Corrupt JSON
-                changed["files_json"] = "[]"
+            actual_count = row[0] if row else 0
+            if actual_count < 0:
+                changed["drop_files"] = True
                 changed["file_count"] = 0
-                append_inventory_log(f"Audit: {vol} has corrupt files_json — reset to empty.")
+                append_inventory_log(f"Audit: {vol} has a corrupt file list — reset to empty.")
+            elif actual_count == 0 and stored_count > 0:
+                changed["file_count"] = 0
+                append_inventory_log(
+                    f"Audit: {vol} claims {stored_count} files but its file list is empty — "
+                    f"resetting file_count so tape re-indexes on next scan."
+                )
+            elif actual_count != stored_count:
+                changed["file_count"] = actual_count
+                append_inventory_log(
+                    f"Audit: {vol} file_count mismatch ({stored_count} stored, "
+                    f"{actual_count} actual) — correcting."
+                )
 
         # 3. used_bytes > 0 but file_count = 0 — try to recover used_bytes from backup_records
         file_count_final = changed.get("file_count", idx.get("file_count") or 0)
@@ -112,11 +105,8 @@ def _inventory_db_audit(live_slots):
                                 "UPDATE tape_catalog SET file_count=?, updated_at=? WHERE volume_tag=? AND is_deleted=0",
                                 (int(val), now_ts(), vol)
                             )
-                        elif col == "files_json":
-                            conn.execute(
-                                "UPDATE tape_catalog SET files_json=?, updated_at=? WHERE volume_tag=? AND is_deleted=0",
-                                (str(val), now_ts(), vol)
-                            )
+                        elif col == "drop_files":
+                            conn.execute("DELETE FROM tape_files WHERE volume_tag=?", (vol,))
                         elif col == "used_bytes":
                             conn.execute(
                                 "UPDATE tape_catalog SET used_bytes=?, space_estimated=?, updated_at=? WHERE volume_tag=? AND is_deleted=0",
@@ -164,7 +154,7 @@ def inventory_worker(mode: str = "full"):
     """
     from .db import list_all_known_indexes, load_tape_index, mark_all_indexes_not_present, mark_tape_archived, read_tape_index_live, save_tape_index, update_tape_index_metadata
     from .drive_history import _save_last_known_loaded_slot, build_loaded_tape_space_info, build_tape_space_info, space_meta_from_info
-    from .state import TapeError, _fmt_ts_short, append_inventory_log, bytes_human, calc_eta_seconds, inventory_should_stop, inventory_wait_if_paused, is_cleaning_volume_tag, log_action, log_traceback, now_ts, request_inventory_resume, run_cmd, set_inventory_state
+    from .state import TapeError, _fmt_ts_short, append_inventory_log, bytes_human, calc_eta_seconds, inventory_should_stop, inventory_wait_if_paused, is_cleaning_volume_tag, log_action, log_traceback, now_ts, request_inventory_resume, run_cmd, secs_human, set_inventory_state
     from .mqtt import publish_state_to_mqtt
     from .changer import refresh_state
     from .notify import check_full_tapes, notify_inventory_done
@@ -573,7 +563,7 @@ def inventory_worker(mode: str = "full"):
             set_inventory_state(status="auditing", last_message="Auditing catalog…")
             publish_state_to_mqtt(refresh_state())
             try:
-                _inventory_db_audit(full_slots_fresh)
+                _inventory_db_audit(full_slots_fresh, check_file_lists=(mode == "full"))
             except Exception as _ae:
                 append_inventory_log(f"Catalog audit error: {_ae}")
                 log_action("inventory_audit", False, str(_ae))
@@ -586,7 +576,7 @@ def inventory_worker(mode: str = "full"):
         drive_after = refresh_state().get("drive", {})
         drive_tape_after = drive_after.get("volume_tag", "") if not drive_after.get("empty") else ""
         final_msg = (
-            f"Inventory {final_status}. "
+            f"Inventory {final_status} in {secs_human(now_ts() - inv_started_at)}. "
             f"{scanned_count} tape(s) processed. "
             f"Drive: {'tape ' + drive_tape_after if drive_tape_after else 'empty'}."
         )

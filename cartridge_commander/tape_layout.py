@@ -53,17 +53,18 @@ _layout_lock = threading.RLock()
 # ---------------------------------------------------------------------------
 
 def _load_row(vol: str) -> Optional[Dict[str, Any]]:
+    """A tape's layout columns.  Its file list is separate (load_tape_files)."""
     from .db import tape_catalog_conn, _json_list
     with tape_catalog_conn() as conn:
         row = conn.execute(
-            "SELECT volume_tag, files_json, backup_dirnames, sessions_json, used_bytes, capacity_bytes "
+            "SELECT volume_tag, file_count, backup_dirnames, sessions_json, used_bytes, capacity_bytes "
             "FROM tape_catalog WHERE volume_tag = ? AND is_deleted = 0", (vol,)
         ).fetchone()
     if not row:
         return None
     return {
         "volume_tag": row["volume_tag"],
-        "files": _json_list(row["files_json"]),
+        "file_count": int(row["file_count"] or 0),
         "backup_dirnames": _json_list(row["backup_dirnames"]),
         "sessions": _json_list(row["sessions_json"]),
         "used_bytes": row["used_bytes"],
@@ -103,7 +104,7 @@ def _write_layout(vol: str, sessions: List[Dict[str, Any]], files: Optional[List
                   dirnames: Optional[List[str]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
     """Persist a tape's sessions (and optionally its file list / dirnames),
     recomputing used space from the sessions."""
-    from .db import tape_catalog_conn, update_tape_index_metadata
+    from .db import tape_catalog_conn, update_tape_index_metadata, write_tape_files
     from .state import now_ts
     sessions = sorted(sessions, key=lambda s: int(s.get("file_number") or 0))
     row = _load_row(vol)
@@ -125,7 +126,6 @@ def _write_layout(vol: str, sessions: List[Dict[str, Any]], files: Optional[List
     if space.get("lto_generation"):
         sets["lto_generation"] = space["lto_generation"]
     if files is not None:
-        sets["files_json"] = json.dumps(files)
         sets["file_count"] = len(files)
     if dirnames is not None:
         sets["backup_dirnames"] = json.dumps(dirnames)
@@ -134,6 +134,8 @@ def _write_layout(vol: str, sessions: List[Dict[str, Any]], files: Optional[List
     with tape_catalog_conn() as conn:
         conn.execute(f"UPDATE tape_catalog SET {cols} WHERE volume_tag = ? AND is_deleted = 0",
                      (*sets.values(), vol))
+        if files is not None:
+            write_tape_files(conn, vol, files)
         conn.commit()
 
 
@@ -150,7 +152,11 @@ def tape_has_data(vol: str) -> bool:
     row = _load_row(vol)
     if not row:
         return False
-    return bool(row["sessions"] or row["files"] or (row["used_bytes"] or 0) > 0)
+    if row["sessions"] or row["file_count"] > 0 or (row["used_bytes"] or 0) > 0:
+        return True
+    from .db import tape_catalog_conn
+    with tape_catalog_conn() as conn:
+        return conn.execute("SELECT 1 FROM tape_files WHERE volume_tag = ?", (vol,)).fetchone() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +209,7 @@ def forget_sessions_from(vol: str, file_number: int, reason: str = "") -> List[D
     Writing at file 0 also clears any file list left from before sessions
     were tracked (the whole tape is being rewritten).
     """
+    from .db import load_tape_files
     from .state import now_ts
     with _layout_lock:
         row = _load_row(vol)
@@ -218,7 +225,7 @@ def forget_sessions_from(vol: str, file_number: int, reason: str = "") -> List[D
             files: List[str] = []
             dirnames: List[str] = []
         else:
-            files = [f for f in row["files"] if f.split("/", 1)[0] not in dropped_dirs]
+            files = [f for f in load_tape_files(vol) if f.split("/", 1)[0] not in dropped_dirs]
             dirnames = [d for d in row["backup_dirnames"] if d not in dropped_dirs]
         _write_layout(vol, keep, files=files, dirnames=dirnames)
 
@@ -275,6 +282,7 @@ def add_backup_sessions(segments: List[Dict[str, Any]], dirname: str, record_id:
     ``files`` (the backup's member list) is added to the file index of every
     tape in the chain, so browsing any of them offers the whole backup.
     """
+    from .db import load_tape_files
     from .state import now_ts
     chain = [{"volume_tag": s["volume_tag"], "file_number": int(s.get("file_number") or 0)} for s in segments]
     parts = len(segments)
@@ -286,7 +294,7 @@ def add_backup_sessions(segments: List[Dict[str, Any]], dirname: str, record_id:
             if row is None:
                 from .db import update_tape_index_metadata
                 update_tape_index_metadata(vol, present=True)
-                row = _load_row(vol) or {"sessions": [], "files": [], "backup_dirnames": []}
+                row = _load_row(vol) or {"sessions": [], "backup_dirnames": []}
             fn = int(seg.get("file_number") or 0)
             sessions = [s for s in row["sessions"] if int(s.get("file_number") or 0) != fn]
             sessions.append({
@@ -306,7 +314,7 @@ def add_backup_sessions(segments: List[Dict[str, Any]], dirname: str, record_id:
             extra: Dict[str, Any] = {}
             if files:
                 prefix = dirname + "/"
-                new_files = [f for f in row["files"] if not (f == dirname or f.startswith(prefix))] + list(files)
+                new_files = [f for f in load_tape_files(vol) if not (f == dirname or f.startswith(prefix))] + list(files)
                 new_dirnames = [d for d in row["backup_dirnames"] if d != dirname] + [dirname]
                 extra = {"written_at": ts}
             _write_layout(vol, sessions, files=new_files, dirnames=new_dirnames, extra=extra)
@@ -632,7 +640,7 @@ def migrate_legacy_layout() -> None:
     Record that, and give each tape a session list so appends start after
     what is really there.
     """
-    from .db import _db_get_json, _db_set_json, list_all_known_indexes
+    from .db import _db_get_json, _db_set_json, list_all_known_indexes, load_tape_files
     from .state import now_ts
     if _db_get_json("tape_layout_version", 0) >= 1:
         return
@@ -663,8 +671,8 @@ def migrate_legacy_layout() -> None:
             dirnames = [dirname] if dirname else []
             files = None
             if dirname and (idx.get("backup_dirnames") or []) != dirnames:
-                row = _load_row(vol) or {"files": []}
-                files = [f for f in row["files"] if f.split("/", 1)[0] == dirname] or row["files"]
+                all_files = load_tape_files(vol)
+                files = [f for f in all_files if f.split("/", 1)[0] == dirname] or all_files
             _write_layout(vol, [sess], files=files, dirnames=dirnames if dirname else None)
     if overwritten_ids:
         _mark_records(overwritten_ids, overwritten=True, overwritten_at=now_ts(),
