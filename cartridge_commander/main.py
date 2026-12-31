@@ -56,6 +56,12 @@ def run() -> None:
     _log_startup_banner()
     monitor.start()
     os.makedirs(TAPE_INDEX_DIR, exist_ok=True)
+    # Compacting the catalog needs a temporary copy as big as the catalog.  By
+    # default that goes to /tmp, i.e. into Docker's own storage, which every
+    # other container shares and which may be on a slow disk.
+    db_dir = os.path.dirname(os.path.abspath(TAPE_CATALOG_DB))
+    os.makedirs(db_dir, exist_ok=True)
+    os.environ.setdefault("SQLITE_TMPDIR", db_dir)
     with monitor.startup_step("opening the catalog"):
         init_tape_catalog()
         migrate_legacy_tape_indexes()
