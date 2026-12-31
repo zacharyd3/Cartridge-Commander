@@ -83,6 +83,16 @@ def init_tape_catalog() -> None:
             # with their file number and (for backups spanning tapes) the full
             # chain of segments.  Maintained by tape_layout.
             conn.execute("ALTER TABLE tape_catalog ADD COLUMN sessions_json TEXT NOT NULL DEFAULT '[]'")
+        # File lists live apart from tape_catalog: they can run to hundreds of MB
+        # per tape, and SQLite rewrites a whole row -- list included -- on any
+        # UPDATE, and reads past it to reach the columns stored after it.
+        # A tape has a row here only if its list is non-empty.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tape_files (
+                volume_tag TEXT PRIMARY KEY,
+                files_json TEXT NOT NULL
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS app_kv (
                 key TEXT PRIMARY KEY,
@@ -103,6 +113,62 @@ def init_tape_catalog() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_app_log_cat ON app_log(category, ts DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tape_catalog_present ON tape_catalog(present, is_deleted)")
         conn.commit()
+    _move_file_lists()
+
+def _move_file_lists() -> None:
+    """Move file lists still held in tape_catalog.files_json (now a legacy
+    column, always '[]') to tape_files.  One transaction per tape, done inside
+    SQLite, so it needs little memory and an interrupted upgrade resumes."""
+    log = get_logger("app")
+    with tape_catalog_conn() as conn:
+        vols = [r[0] for r in conn.execute(
+            "SELECT volume_tag FROM tape_catalog WHERE files_json <> '[]'").fetchall()]
+    for i, vol in enumerate(vols, 1):
+        log.info("Catalog upgrade: moving the file list of %s (%d/%d)…", vol, i, len(vols))
+        with tape_catalog_conn() as conn:
+            conn.execute("INSERT OR REPLACE INTO tape_files (volume_tag, files_json) "
+                         "SELECT volume_tag, files_json FROM tape_catalog "
+                         "WHERE volume_tag = ? AND files_json <> ''", (vol,))
+            conn.execute("""
+                UPDATE tape_catalog SET files_json = '[]',
+                    file_count = CASE WHEN file_count = 0 AND json_valid(files_json)
+                                      THEN COALESCE(json_array_length(files_json), 0)
+                                      ELSE file_count END
+                WHERE volume_tag = ?""", (vol,))
+            conn.commit()
+
+def compact_catalog() -> None:
+    """VACUUM the DB, but only when a good part of it is reclaimable.
+
+    VACUUM rewrites the whole file (twice, with WAL), which on a catalog of
+    several GB is enough disk traffic to stall the host -- too much to do on
+    every start for nothing.
+    """
+    conn = sqlite3.connect(TAPE_CATALOG_DB)
+    try:
+        page_size, pages, free = (conn.execute(f"PRAGMA {p}").fetchone()[0]
+                                  for p in ("page_size", "page_count", "freelist_count"))
+        if free * page_size >= 64 * 1024 * 1024 and free * 4 >= pages:
+            get_logger("app").info("Compacting the catalog database (%d of %d MB reclaimable)…",
+                                   free * page_size >> 20, pages * page_size >> 20)
+            conn.execute("VACUUM")
+    finally:
+        conn.close()
+
+def load_tape_files(vol: str) -> List[str]:
+    """The file list of one tape.  Can be millions of entries: call it only
+    when the names themselves are needed."""
+    with tape_catalog_conn() as conn:
+        row = conn.execute("SELECT files_json FROM tape_files WHERE volume_tag = ?", (vol,)).fetchone()
+    return _json_list(row[0]) if row else []
+
+def write_tape_files(conn: sqlite3.Connection, vol: str, files: List[str]) -> None:
+    """Replace a tape's file list, within the caller's transaction."""
+    if files:
+        conn.execute("INSERT OR REPLACE INTO tape_files (volume_tag, files_json) VALUES (?, ?)",
+                     (vol, json.dumps(files)))
+    else:
+        conn.execute("DELETE FROM tape_files WHERE volume_tag = ?", (vol,))
 
 def db_log(category: str, level: str, message: str, console_level: Optional[str] = None) -> None:
     """Write to the UI's app_log table and mirror to the container log.
@@ -258,17 +324,12 @@ def _json_list(raw: Any) -> List[Any]:
     return val if isinstance(val, list) else []
 
 def _row_to_index(row: sqlite3.Row) -> Dict[str, Any]:
+    """Catalog entry for one tape, without its file list (see load_tape_files)."""
     from .drive_history import build_tape_space_info
-    files = []
-    try:
-        files = json.loads(row['files_json'] or '[]')
-    except Exception:
-        files = []
     data = {
         'volume_tag': row['volume_tag'],
         'written_at': row['written_at'],
-        'file_count': int(row['file_count'] or len(files)),
-        'files': files,
+        'file_count': int(row['file_count'] or 0),
         'present': _catalog_bool(row['present']),
         'last_seen_at': row['last_seen_at'],
         'last_seen_slot': row['last_seen_slot'],
@@ -312,23 +373,19 @@ def save_tape_index(vol, files, written_at, meta=None):
     with tape_catalog_conn() as conn:
         conn.execute("""
             INSERT INTO tape_catalog (
-                volume_tag, written_at, file_count, files_json,
+                volume_tag, written_at, file_count,
                 present, last_seen_at, last_seen_slot, magazine, slot_in_magazine,
                 purpose, is_cleaning, lto_generation, capacity_bytes, used_bytes,
                 remaining_bytes, remaining_pct, space_estimated, backup_dirnames,
                 is_deleted, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             ON CONFLICT(volume_tag) DO UPDATE SET
                 written_at=excluded.written_at,
-                -- Only overwrite files_json when the new list is non-empty.
-                -- An empty list from a failed tar -tf would otherwise silently
-                -- wipe a previously-saved good index.
+                -- Only replace the count (and the list, below) when the new
+                -- list is non-empty.
                 file_count=CASE WHEN excluded.file_count > 0
                                 THEN excluded.file_count
                                 ELSE tape_catalog.file_count END,
-                files_json=CASE WHEN excluded.file_count > 0
-                                THEN excluded.files_json
-                                ELSE tape_catalog.files_json END,
                 present=COALESCE(excluded.present, tape_catalog.present),
                 last_seen_at=COALESCE(excluded.last_seen_at, tape_catalog.last_seen_at),
                 last_seen_slot=COALESCE(excluded.last_seen_slot, tape_catalog.last_seen_slot),
@@ -349,7 +406,6 @@ def save_tape_index(vol, files, written_at, meta=None):
             vol,
             int(written_at or ts_now),
             len(files),
-            json.dumps(files),
             1 if meta.get('present') else 0,
             meta.get('last_seen_at') if meta.get('last_seen_at') is not None else ts_now,
             meta.get('last_seen_slot'),
@@ -367,6 +423,10 @@ def save_tape_index(vol, files, written_at, meta=None):
             ts_now,
             ts_now,
         ))
+        # An empty list from a failed tar -tf must not silently wipe a
+        # previously-saved good index.
+        if files:
+            write_tape_files(conn, vol, files)
         conn.commit()
 
     # A live read of the tape (TapeListing) also says where each backup sits:
@@ -493,6 +553,7 @@ def delete_tape_index(vol: str, permanent: bool = False) -> bool:
     with tape_catalog_conn() as conn:
         if permanent:
             cur = conn.execute("DELETE FROM tape_catalog WHERE volume_tag = ?", (vol,))
+            conn.execute("DELETE FROM tape_files WHERE volume_tag = ?", (vol,))
         else:
             cur = conn.execute(
                 "UPDATE tape_catalog SET is_deleted = 1, present = 0, updated_at = ? WHERE volume_tag = ?",
@@ -690,9 +751,7 @@ def list_all_known_indexes(include_deleted: bool = False):
         rows = conn.execute(query, params).fetchall()
     result = []
     for row in rows:
-        item = _row_to_index(row)
-        item.pop('files', None)
-        result.append(item)
+        result.append(_row_to_index(row))
     return result
 
 # ---------------------------------------------------------------------------

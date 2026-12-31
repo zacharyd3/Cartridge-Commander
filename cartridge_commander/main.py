@@ -8,14 +8,13 @@ import os
 import sys
 import datetime
 import threading
-import sqlite3
 from .flaskapp import app
 from . import config as cfg
 from .config import CHANGER, INCREMENTAL_DIR, STARTUP_QUICK_SCAN, TAPE_CATALOG_DB, TAPE_INDEX_DIR, validate_device_paths
 from .logsetup import LOG_HTTP_REQUESTS, LOG_LEVEL, configure_logging, get_logger
 from .settings import _load_gfs_config, _load_ha_config, _load_notify_config, _load_restore_subfolder_pattern, _load_tape_fill_strategy, _load_allow_tape_spanning, _load_tape_full_reserve_pct
 from .changer import refresh_state
-from .db import _load_action_log, db_log, init_tape_catalog, list_all_known_indexes, migrate_legacy_tape_indexes
+from .db import _load_action_log, compact_catalog, db_log, init_tape_catalog, list_all_known_indexes, migrate_legacy_tape_indexes
 from .drive_history import _load_drive_history, _load_last_known_loaded_slot
 from .records import _load_backup_records
 from .mqtt import mqtt_available, mqtt_loop
@@ -57,13 +56,8 @@ def run() -> None:
     os.makedirs(TAPE_INDEX_DIR, exist_ok=True)
     init_tape_catalog()
     migrate_legacy_tape_indexes()
-    # Compact the DB on startup — reclaims space from deleted rows and soft-deleted
-    # catalog entries.  VACUUM cannot run inside a transaction so we open a raw
-    # connection.  This is fast (seconds) for a small tape-library DB.
     try:
-        _vconn = sqlite3.connect(TAPE_CATALOG_DB)
-        _vconn.execute("VACUUM")
-        _vconn.close()
+        compact_catalog()
     except Exception as e:
         _log.warning("Startup VACUUM of %s failed: %s", TAPE_CATALOG_DB, e)
     # Check the device paths before any worker shells out to mtx/mt. A bad path

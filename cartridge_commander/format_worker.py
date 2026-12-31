@@ -141,7 +141,6 @@ def format_worker(tapes: List[Dict[str, Any]], catalog_only: bool = False) -> No
                     UPDATE tape_catalog SET
                         written_at = NULL,
                         file_count = 0,
-                        files_json = '[]',
                         used_bytes = 0,
                         remaining_bytes = NULL,
                         remaining_pct = NULL,
@@ -156,6 +155,7 @@ def format_worker(tapes: List[Dict[str, Any]], catalog_only: bool = False) -> No
                         updated_at = ?
                     WHERE volume_tag = ? AND is_deleted = 0
                 """, (slot, now_ts(), now_ts(), vol))
+                conn.execute("DELETE FROM tape_files WHERE volume_tag = ?", (vol,))
                 conn.commit()
 
             # Remove backup records that lived only on this tape so space

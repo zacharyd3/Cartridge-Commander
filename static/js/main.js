@@ -47,7 +47,14 @@ ensureSettings().then(s => {
 });
 Promise.all([ensureRecords(), ensureSchedules()]).then(() => refreshIfOn(['library']));
 pollOnce();
-setInterval(pollOnce, window.APP_CONFIG.pollingMs);
+// Skip a tick while the last one is still waiting: if the server is slow, stacking up
+// more requests only makes it slower.
+let _polling = false;
+setInterval(async () => {
+  if(_polling) return;
+  _polling = true;
+  try{ await pollOnce(); } finally{ _polling = false; }
+}, window.APP_CONFIG.pollingMs);
 // Records change slowly; refresh them in the background once a minute.
 setInterval(() => ensureRecords().then(() => refreshIfOn(['library'])), 60000);
 

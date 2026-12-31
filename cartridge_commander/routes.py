@@ -15,7 +15,7 @@ from . import state as shared_state
 from .state import TapeError, append_inventory_log, current_backup_log_level, is_cleaning_volume_tag, log_action, normalize_backup_log_level, now_ts, request_inventory_pause, request_inventory_resume, request_inventory_stop, run_cmd, set_changer_state, snapshot_backup_job, snapshot_changer_job, snapshot_format_job, snapshot_inventory_job, snapshot_restore_job, snapshot_verify_job
 from .settings import _NOTIFY_DEFAULT_TEMPLATES, TAPE_FULL_RESERVE_MAX, TAPE_FULL_RESERVE_MIN, build_restore_dest, get_ha_config, get_gfs_config, get_notify_config, get_restore_subfolder_pattern, get_tape_fill_strategy, get_tape_full_reserve_pct, set_gfs_config, set_ha_config, set_notify_config, set_restore_subfolder_pattern, set_tape_fill_strategy, set_tape_full_reserve_pct, get_allow_tape_spanning, set_allow_tape_spanning
 from .changer import ensure_under_backup_root, ensure_under_restore_root, normalize_excludes, get_cleaning_slot, get_mail_slot_info, list_directories, list_restore_directories, refresh_state
-from .db import delete_tape_index, list_all_known_indexes, load_tape_index, mark_tape_archived, read_tape_index_live, save_tape_index, update_tape_index_metadata
+from .db import delete_tape_index, list_all_known_indexes, load_tape_files, load_tape_index, mark_tape_archived, read_tape_index_live, save_tape_index, update_tape_index_metadata
 from .drive_history import _save_last_known_loaded_slot, build_loaded_tape_space_info, get_drive_info, get_effective_loaded_slot, space_meta_from_info, tape_fill_status
 from .records import get_backup_records, get_tape_health, gfs_classify, gfs_get_recyclable, gfs_stream_key, gfs_stream_keeps
 from .mqtt import publish_state_to_mqtt
@@ -84,7 +84,7 @@ def api_tape_index():
     if vol:
         idx = load_tape_index(vol)
         if idx is None: return jsonify({"ok":False,"error":f"No index for {vol}"}), 404
-        return jsonify({"ok":True,**idx})
+        return jsonify({"ok":True,**idx,"files":load_tape_files(vol)})
     # Each entry carries tape selection's verdict on whether the tape is full,
     # so the catalog flags exactly the tapes backups will no longer pick.
     recyclable = set(gfs_get_recyclable())
